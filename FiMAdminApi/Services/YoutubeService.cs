@@ -626,7 +626,7 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
             var statuses = items.Select(b =>
             {
                 var stream = !string.IsNullOrEmpty(b.ContentDetails.BoundStreamId)
-                    ? streams[b.ContentDetails.BoundStreamId]
+                    ? streams.GetValueOrDefault(b.ContentDetails.BoundStreamId)
                     : null;
                 return new YoutubeBroadcastStatus(
                     BroadcastId: b.Id,
