@@ -5,6 +5,7 @@ using Google.Apis.Oauth2.v2;
 using Google.Apis.Services;
 using Google.Apis.Upload;
 using Google.Apis.YouTube.v3.Data;
+using Newtonsoft.Json.Linq;
 
 namespace FiMAdminApi.Services;
 
@@ -202,17 +203,112 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
     }
 
     /// <summary>
-    /// Create a new live broadcast and ensure it is bound to a live stream. By default this binds to
-    /// the account's existing (default) live stream. If <paramref name="createNewStreamKey"/> is true
-    /// a new live stream (and therefore a new stream key) will be created and the broadcast will be
-    /// bound to that stream. Optional scheduled start and end datetimes can be provided.
+    /// Resolve the account's YouTube "Default stream key" live stream, creating one only if it truly does not exist.
+    /// Callers should resolve this once per account and pass the result to <see cref="CreateNewLiveStreamAsync"/> /
+    /// <see cref="UpdateExistingLiveStreamAsync"/> so every broadcast in a batch is bound to the same stream key.
+    /// </summary>
+    public async Task<ResolvedYoutubeStream?> GetOrCreateDefaultStreamAsync(string acctEmail, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(acctEmail)) throw new ArgumentNullException(nameof(acctEmail));
+
+        var accessToken = await GetAuthorizationToken(acctEmail, cancellationToken);
+        if (string.IsNullOrWhiteSpace(accessToken))
+        {
+            logger.LogError("No access token available for account {Email}; cannot resolve default stream key.", acctEmail);
+            return null;
+        }
+
+        try
+        {
+            var yt = BuildYtClient(accessToken);
+
+            // The .NET client library no longer models snippet.isDefaultStream, so list streams via the raw API
+            // (using the client's authenticated HttpClient) to read it.
+            var candidates = new List<(LiveStream Stream, bool IsDefault)>();
+            string? pageToken = null;
+            do
+            {
+                var url = "https://www.googleapis.com/youtube/v3/liveStreams?part=id,snippet,cdn,contentDetails&mine=true&maxResults=50"
+                          + (pageToken is null ? "" : $"&pageToken={Uri.EscapeDataString(pageToken)}");
+                var json = await yt.HttpClient.GetStringAsync(url, cancellationToken);
+                var page = JObject.Parse(json);
+                foreach (var item in page["items"] ?? new JArray())
+                {
+                    var stream = item.ToObject<LiveStream>();
+                    if (stream?.Id is null) continue;
+                    var isDefault = item["snippet"]?["isDefaultStream"]?.Value<bool?>() ?? false;
+                    candidates.Add((stream, isDefault));
+                }
+                pageToken = page["nextPageToken"]?.Value<string>();
+            } while (!string.IsNullOrEmpty(pageToken));
+
+            var chosen = candidates.FirstOrDefault(c => c.IsDefault).Stream;
+            if (chosen is null)
+            {
+                chosen = candidates.FirstOrDefault(c =>
+                    string.Equals(c.Stream.Snippet?.Title?.Trim(), DefaultStreamTitle, StringComparison.OrdinalIgnoreCase)).Stream;
+                if (chosen is not null)
+                {
+                    logger.LogWarning("No stream flagged isDefaultStream for account {Email}; using stream titled '{Title}' ({StreamId}).",
+                        acctEmail, DefaultStreamTitle, chosen.Id);
+                }
+            }
+
+            if (chosen is null)
+            {
+                logger.LogError("No default stream key found for account {Email} ({Count} streams checked); creating a new '{Title}' stream.",
+                    acctEmail, candidates.Count, DefaultStreamTitle);
+                var newStream = new LiveStream
+                {
+                    Snippet = new LiveStreamSnippet { Title = DefaultStreamTitle },
+                    Cdn = new CdnSettings
+                    {
+                        IngestionType = "rtmp",
+                        Resolution = "variable",
+                        FrameRate = "variable"
+                    },
+                    ContentDetails = new LiveStreamContentDetails { IsReusable = true }
+                };
+                chosen = await yt.LiveStreams.Insert(newStream, "snippet,cdn,contentDetails").ExecuteAsync(cancellationToken);
+            }
+
+            var ingestion = chosen.Cdn?.IngestionInfo;
+            if (chosen.Id is null || string.IsNullOrWhiteSpace(ingestion?.StreamName))
+            {
+                logger.LogError("Default stream for account {Email} is missing an id or stream key.", acctEmail);
+                return null;
+            }
+
+            logger.LogInformation("Using YouTube stream '{Title}' ({StreamId}) as default stream key for account {Email}.",
+                chosen.Snippet?.Title, chosen.Id, acctEmail);
+
+            return new ResolvedYoutubeStream(
+                StreamId: chosen.Id,
+                RtmpIngestionAddress: ingestion.IngestionAddress ?? string.Empty,
+                StreamName: ingestion.StreamName,
+                ChannelId: chosen.Snippet?.ChannelId,
+                CaptionIngestionUrl: chosen.ContentDetails?.ClosedCaptionsIngestionUrl
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Error resolving default stream key for account {Email}.", acctEmail);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Create a new live broadcast bound to <paramref name="defaultStream"/> (from <see cref="GetOrCreateDefaultStreamAsync"/>).
+    /// If <paramref name="createNewStreamKey"/> is true a new live stream (and therefore a new stream key) will be created
+    /// and the broadcast will be bound to that stream instead. Optional scheduled start can be provided.
     /// </summary>
     public async Task<YoutubeIngestionInfo?> CreateNewLiveStreamAsync(
-        string acctEmail, 
-        string title, 
-        string description, 
+        string acctEmail,
+        ResolvedYoutubeStream defaultStream,
+        string title,
+        string description,
         DateTimeOffset? scheduledStart = null,
-        byte[]? thumbnailBytes = null, 
+        byte[]? thumbnailBytes = null,
         bool createNewStreamKey = false,
         CancellationToken cancellationToken = default
     )
@@ -228,14 +324,9 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
 
         try
         {
-            var cred = GoogleCredential.FromAccessToken(accessToken);
-            var yt = new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
-            {
-                HttpClientInitializer = cred,
-                ApplicationName = "FiMAdminApi"
-            });
+            var yt = BuildYtClient(accessToken);
 
-            Google.Apis.YouTube.v3.Data.LiveStream? streamToUse = null;
+            var streamToUse = defaultStream;
 
             if (createNewStreamKey)
             {
@@ -250,45 +341,23 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
                     {
                         IngestionType = "rtmp",
                         Resolution = "variable",
-                        Format = "1080p"
+                        FrameRate = "variable"
                     }
                 };
 
-                var insertStreamReq = yt.LiveStreams.Insert(newStream, "snippet,cdn");
-                streamToUse = await insertStreamReq.ExecuteAsync(cancellationToken);
-            }
-            else
-            {
-                var listReq = yt.LiveStreams.List("id,cdn,snippet");
-                listReq.Mine = true;
-                var listResp = await listReq.ExecuteAsync(cancellationToken);
-                streamToUse = listResp.Items?.FirstOrDefault();
-
-                if (streamToUse is null)
+                var created = await yt.LiveStreams.Insert(newStream, "snippet,cdn,contentDetails").ExecuteAsync(cancellationToken);
+                if (created?.Id is null)
                 {
-                    var fallbackStream = new Google.Apis.YouTube.v3.Data.LiveStream
-                    {
-                        Snippet = new Google.Apis.YouTube.v3.Data.LiveStreamSnippet
-                        {
-                            Title = string.IsNullOrWhiteSpace(title) ? "Default Stream" : title + " Stream",
-                            Description = description
-                        },
-                        Cdn = new Google.Apis.YouTube.v3.Data.CdnSettings
-                        {
-                            IngestionType = "rtmp",
-                            Resolution = "variable",
-                            Format = "1080p"
-                        }
-                    };
-
-                    streamToUse = await yt.LiveStreams.Insert(fallbackStream, "snippet,cdn").ExecuteAsync(cancellationToken);
+                    logger.LogError("Failed to create a new live stream for account {Email}.", acctEmail);
+                    return null;
                 }
-            }
-
-            if (streamToUse?.Id is null)
-            {
-                logger.LogError("Failed to obtain or create a live stream for account {Email}.", acctEmail);
-                return null;
+                streamToUse = new ResolvedYoutubeStream(
+                    StreamId: created.Id,
+                    RtmpIngestionAddress: created.Cdn?.IngestionInfo?.IngestionAddress ?? string.Empty,
+                    StreamName: created.Cdn?.IngestionInfo?.StreamName ?? string.Empty,
+                    ChannelId: created.Snippet?.ChannelId,
+                    CaptionIngestionUrl: created.ContentDetails?.ClosedCaptionsIngestionUrl
+                );
             }
 
             // Create the broadcast
@@ -314,16 +383,14 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
                     EnableAutoStop = false,
                 }
             };
-
-            // Do not include contentDetails during insert (some accounts/APIs reject that part on insert).
-            // We'll set contentDetails via a separate update call after creating and binding the broadcast.
+            ApplyBroadcastTemplate(broadcast);
 
             var insertBroadcastReq = yt.LiveBroadcasts.Insert(broadcast, "snippet,status,contentDetails");
             var broadcastResp = await insertBroadcastReq.ExecuteAsync(cancellationToken);
 
             // Bind the broadcast to the chosen stream
             var bindReq = yt.LiveBroadcasts.Bind(broadcastResp.Id, "id,contentDetails");
-            bindReq.StreamId = streamToUse.Id;
+            bindReq.StreamId = streamToUse.StreamId;
             await bindReq.ExecuteAsync(cancellationToken);
 
             // Upload thumbnail if provided
@@ -338,12 +405,12 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
                 }
             }
 
-            var ingestion = streamToUse.Cdn?.IngestionInfo;
             return new YoutubeIngestionInfo(
-                RtmpIngestionAddress: ingestion?.IngestionAddress ?? string.Empty,
-                StreamName: ingestion?.StreamName ?? string.Empty,
-                ChannelId: streamToUse.Snippet?.ChannelId,
-                BroadcastId: broadcastResp.Id
+                RtmpIngestionAddress: streamToUse.RtmpIngestionAddress,
+                StreamName: streamToUse.StreamName,
+                ChannelId: streamToUse.ChannelId,
+                BroadcastId: broadcastResp.Id,
+                CaptionIngestionUrl: streamToUse.CaptionIngestionUrl
             );
         }
         catch (Exception ex)
@@ -361,6 +428,7 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
     /// </summary>
     public async Task<YoutubeIngestionInfo?> UpdateExistingLiveStreamAsync(
         string acctEmail,
+        ResolvedYoutubeStream defaultStream,
         string broadcastId,
         string title,
         string description,
@@ -380,20 +448,19 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
         try
         {
             // Directly update the provided broadcast id
-            var updated = await UpdateExistingBroadcastAsync(acctEmail, broadcastId, title, description, scheduledStart, thumbnailBytes, cancellationToken);
+            var updated = await UpdateExistingBroadcastAsync(acctEmail, defaultStream, broadcastId, title, description, scheduledStart, thumbnailBytes, cancellationToken);
             if (!updated)
             {
                 logger.LogWarning("Failed to update existing broadcast {BroadcastId} for account {Email}.", broadcastId, acctEmail);
                 return null;
             }
 
-            // Retrieve ingestion info (default live stream) to return stream name/RTMP address
-            var ingestion = await GetDefaultStreamIngestionInfo(acctEmail);
             return new YoutubeIngestionInfo(
-                RtmpIngestionAddress: ingestion?.RtmpIngestionAddress ?? string.Empty,
-                StreamName: ingestion?.StreamName ?? string.Empty,
-                ChannelId: ingestion?.ChannelId,
-                BroadcastId: broadcastId
+                RtmpIngestionAddress: defaultStream.RtmpIngestionAddress,
+                StreamName: defaultStream.StreamName,
+                ChannelId: defaultStream.ChannelId,
+                BroadcastId: broadcastId,
+                CaptionIngestionUrl: defaultStream.CaptionIngestionUrl
             );
         }
         catch (Exception ex)
@@ -484,25 +551,15 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
                 existingBroadcast = (await existingBroadcastReq.ExecuteAsync(cancellationToken)).Items.Single();
             }
 
+            // Persist any other populated values (captions, DVR, etc.); omitted values would be reset to defaults
+            var contentDetails = CopyContentDetails(existingBroadcast.ContentDetails);
+            contentDetails.EnableAutoStop = autoStop;
+            contentDetails.EnableAutoStart = autoStart;
+
             var update = new LiveBroadcast
             {
                 Id = broadcastId,
-                ContentDetails = new LiveBroadcastContentDetails
-                {
-                    EnableAutoStop = autoStop,
-                    EnableAutoStart = autoStart,
-                    
-                    // Persist any other populated values, if not passed in then existing values will be set to defaults
-                    MonitorStream = new MonitorStreamInfo
-                    {
-                        EnableMonitorStream = existingBroadcast.ContentDetails.MonitorStream.EnableMonitorStream,
-                        BroadcastStreamDelayMs = existingBroadcast.ContentDetails.MonitorStream.BroadcastStreamDelayMs
-                    },
-                    EnableClosedCaptions = existingBroadcast.ContentDetails.EnableClosedCaptions,
-                    EnableDvr = existingBroadcast.ContentDetails.EnableDvr,
-                    EnableEmbed = existingBroadcast.ContentDetails.EnableEmbed,
-                    RecordFromStart = existingBroadcast.ContentDetails.RecordFromStart
-                }
+                ContentDetails = contentDetails
             };
 
             var req = yt.LiveBroadcasts.Update(update, "contentDetails");
@@ -764,6 +821,7 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
     /// </summary>
     private async Task<bool> UpdateExistingBroadcastAsync(
         string acctEmail,
+        ResolvedYoutubeStream defaultStream,
         string broadcastId,
         string? title = null,
         string? description = null,
@@ -826,23 +884,40 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
             var updateReq = yt.LiveBroadcasts.Update(updateBroadcast, "snippet");
             await updateReq.ExecuteAsync(cancellationToken);
 
-            // Ensure the broadcast is bound to the account's default live stream so it uses the default stream key.
+            // Re-apply the broadcast template (not made for kids, captions) so older broadcasts pick it up.
+            // Updating a part replaces it wholesale, so carry over the existing values we don't intend to change.
             try
             {
-                var streamsReq = yt.LiveStreams.List("id,cdn,snippet");
-                streamsReq.Mine = true;
-                var streamsResp = await streamsReq.ExecuteAsync(cancellationToken);
-                var defaultStream = streamsResp.Items?.FirstOrDefault();
-                if (defaultStream?.Id is not null)
+                var templateUpdate = new LiveBroadcast
                 {
-                    var bindReq = yt.LiveBroadcasts.Bind(broadcastId, "id,contentDetails");
-                    bindReq.StreamId = defaultStream.Id;
-                    await bindReq.ExecuteAsync(cancellationToken);
-                }
+                    Id = broadcastId,
+                    Status = new LiveBroadcastStatus
+                    {
+                        PrivacyStatus = broadcast.Status?.PrivacyStatus ?? "public"
+                    },
+                    ContentDetails = CopyContentDetails(broadcast.ContentDetails)
+                };
+                ApplyBroadcastTemplate(templateUpdate);
+                await yt.LiveBroadcasts.Update(templateUpdate, "status,contentDetails").ExecuteAsync(cancellationToken);
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to bind broadcast to default live stream; stream key may not be updated.");
+                logger.LogWarning(ex, "Failed to apply broadcast template to {BroadcastId}; continuing.", broadcastId);
+            }
+
+            // Ensure the broadcast is bound to the account's default live stream so it uses the default stream key.
+            if (broadcast.ContentDetails?.BoundStreamId != defaultStream.StreamId)
+            {
+                try
+                {
+                    var bindReq = yt.LiveBroadcasts.Bind(broadcastId, "id,contentDetails");
+                    bindReq.StreamId = defaultStream.StreamId;
+                    await bindReq.ExecuteAsync(cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Failed to bind broadcast {BroadcastId} to default live stream; stream key may not be updated.", broadcastId);
+                }
             }
 
             // Upload thumbnail if provided.
@@ -874,56 +949,52 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
     }
     
     /// <summary>
-    /// Retrieve the default/live stream ingestion information for the authorized account (RTMP/ingestionAddress and streamName).
-    /// Returns null if no stream is found or on error.
+    /// Standard settings applied to every broadcast we create or update:
+    /// audience "not made for kids" and closed captions via HTTP POST ("POST captions to URL").
+    /// `enableClosedCaptions = true` is the API's equivalent of closedCaptionsType = closedCaptionsHttpPost;
+    /// the .NET client library no longer models closedCaptionsType directly.
     /// </summary>
-    private async Task<YoutubeIngestionInfo?> GetDefaultStreamIngestionInfo(string acctEmail)
+    private static void ApplyBroadcastTemplate(LiveBroadcast broadcast)
     {
-        var accessToken = await GetAuthorizationToken(acctEmail);
-        if (string.IsNullOrWhiteSpace(accessToken)) return null;
+        broadcast.Status ??= new LiveBroadcastStatus { PrivacyStatus = "public" };
+        broadcast.Status.SelfDeclaredMadeForKids = false;
 
-        try
-        {
-            var cred = GoogleCredential.FromAccessToken(accessToken);
-            var yt = new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
-            {
-                HttpClientInitializer = cred,
-                ApplicationName = "FiMAdminApi"
-            });
-
-            // List live streams for the authorized account. Prefer the first one (default/primary).
-            var listReq = yt.LiveStreams.List("id,cdn,snippet");
-            listReq.Mine = true;
-            var listResp = await listReq.ExecuteAsync();
-            var stream = listResp.Items?.FirstOrDefault();
-            if (stream is null)
-            {
-                logger.LogWarning("No live streams found for Google account {Email} when attempting to retrieve ingestion info.", acctEmail);
-                return null;
-            }
-
-            var ingestion = stream.Cdn?.IngestionInfo;
-            if (ingestion == null)
-            {
-                logger.LogWarning("Live stream for account {Email} has no ingestion info.", acctEmail);
-                return null;
-            }
-
-            var channelId = stream.Snippet?.ChannelId;
-
-            return new YoutubeIngestionInfo(
-                RtmpIngestionAddress: ingestion.IngestionAddress ?? string.Empty,
-                StreamName: ingestion.StreamName ?? string.Empty,
-                ChannelId: channelId,
-                BroadcastId: null
-            );
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error retrieving YouTube ingestion info for account {Email}.", acctEmail);
-            return null;
-        }
+        broadcast.ContentDetails ??= new LiveBroadcastContentDetails();
+        broadcast.ContentDetails.EnableClosedCaptions = true;
     }
+
+    /// <summary>
+    /// Copy the writable contentDetails fields of an existing broadcast so a contentDetails update doesn't reset them.
+    /// </summary>
+    private static LiveBroadcastContentDetails CopyContentDetails(LiveBroadcastContentDetails? existing)
+    {
+        return new LiveBroadcastContentDetails
+        {
+            EnableAutoStart = existing?.EnableAutoStart,
+            EnableAutoStop = existing?.EnableAutoStop,
+            MonitorStream = new MonitorStreamInfo
+            {
+                EnableMonitorStream = existing?.MonitorStream?.EnableMonitorStream ?? true,
+                BroadcastStreamDelayMs = existing?.MonitorStream?.BroadcastStreamDelayMs ?? 0
+            },
+            EnableClosedCaptions = existing?.EnableClosedCaptions,
+            EnableDvr = existing?.EnableDvr,
+            EnableEmbed = existing?.EnableEmbed,
+            RecordFromStart = existing?.RecordFromStart,
+            LatencyPreference = existing?.LatencyPreference
+        };
+    }
+
+    private static Google.Apis.YouTube.v3.YouTubeService BuildYtClient(string accessToken)
+    {
+        return new Google.Apis.YouTube.v3.YouTubeService(new BaseClientService.Initializer
+        {
+            HttpClientInitializer = GoogleCredential.FromAccessToken(accessToken),
+            ApplicationName = "FiMAdminApi"
+        });
+    }
+
+    private const string DefaultStreamTitle = "Default stream key";
 }
 
 public record YoutubeBroadcastStatus(
@@ -948,5 +1019,14 @@ public record YoutubeIngestionInfo(
     string RtmpIngestionAddress,
     string StreamName,
     string? ChannelId,
-    string? BroadcastId
+    string? BroadcastId,
+    string? CaptionIngestionUrl = null
+);
+
+public record ResolvedYoutubeStream(
+    string StreamId,
+    string RtmpIngestionAddress,
+    string StreamName,
+    string? ChannelId,
+    string? CaptionIngestionUrl
 );

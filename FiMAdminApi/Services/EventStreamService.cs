@@ -4,6 +4,7 @@ using FiMAdminApi.Clients.Models;
 using FiMAdminApi.Data.EfPgsql;
 using FiMAdminApi.Models.Enums;
 using FiMAdminApi.Models.Models;
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Event = FiMAdminApi.Models.Models.Event;
 
@@ -69,7 +70,12 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
         }
     }
     
-    public async Task CreateEventStreamFromRoute(Event evt, CancellationToken? cancellationToken = null)
+    /// <param name="defaultYoutubeStreams">
+    /// Per-batch cache of each YouTube account's resolved default stream key, so every broadcast in a batch binds to the
+    /// same key (and at most one key is ever created if the account has none). Pass null to resolve for this event only.
+    /// </param>
+    public async Task CreateEventStreamFromRoute(Event evt, CancellationToken? cancellationToken = null,
+        ConcurrentDictionary<string, Lazy<Task<ResolvedYoutubeStream?>>>? defaultYoutubeStreams = null)
     {
         var ct = cancellationToken ?? CancellationToken.None;
         
@@ -193,6 +199,17 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
                     logger.LogInformation("YouTube account ID for event {EventId} is {AcctId}", evt.Id, acctId);
                     logger.LogInformation("Event {EventId} duration is {EventDuration} days", evt.Id, eventDuration);
 
+                    defaultYoutubeStreams ??= new ConcurrentDictionary<string, Lazy<Task<ResolvedYoutubeStream?>>>(StringComparer.OrdinalIgnoreCase);
+                    var defaultStream = await defaultYoutubeStreams.GetOrAdd(acctId,
+                        id => new Lazy<Task<ResolvedYoutubeStream?>>(() => youtubeService.GetOrCreateDefaultStreamAsync(id, ct))).Value;
+                    if (defaultStream is null)
+                    {
+                        logger.LogError(
+                            "Could not resolve default YouTube stream key for account {AcctId}; skipping YouTube streams for event {EventId}",
+                            acctId, evt.Id);
+                        return;
+                    }
+
                     // List of streams to be created
                     var youtubeStreams = new List<YoutubeIngestionInfo>();
 
@@ -225,7 +242,8 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
                         // 2. Look for stream with identical suffixes or start dates
                         var exists2 = existingStreams != null && exactExisting.Count > 0;
 
-                        YoutubeIngestionInfo? youtubeStream;
+                        YoutubeIngestionInfo? youtubeStream = null;
+                        var isUpdate = false;
                         if (exists1 || exists2)
                         {
                             logger.LogInformation(
@@ -233,44 +251,49 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
                                 evt.Id, day);
 
                             // Choose DB record to update
-                            var existingToUpdate = exactExisting.FirstOrDefault();
+                            var existingToUpdate = exactExisting.FirstOrDefault() ?? (exists1 ? existingStreams![0] : null);
 
                             if (existingToUpdate != null && !string.IsNullOrWhiteSpace(existingToUpdate.InternalId))
                             {
-                                youtubeStream = await youtubeService.UpdateExistingLiveStreamAsync(acctId,
+                                youtubeStream = await youtubeService.UpdateExistingLiveStreamAsync(acctId, defaultStream,
                                     existingToUpdate.InternalId, streamTitle, description ?? string.Empty, streamDate,
                                     thumbnail, ct);
-
-                                // Update the db
-                                if (youtubeStream != null && dataContext.EventStreams != null)
-                                {
-                                    try
-                                    {
-                                        await dataContext.EventStreams.Where(es => es.Id == existingToUpdate.Id)
-                                            .ExecuteUpdateAsync(s =>
-                                                    s.SetProperty(e => e.Title, streamTitle)
-                                                        .SetProperty(e => e.StartTime, streamDate)
-                                                        // TODO: we should put together StreamInfos first so we can ensure consistency
-                                                        .SetProperty(e => e.EndTime, streamDate.AddDays(1))
-                                                        .SetProperty(e => e.Url,
-                                                            $"https://www.youtube.com/embed/{youtubeStream.BroadcastId}"),
-                                                cancellationToken: ct);
-                                    }
-                                    catch (Exception ex)
-                                    {
-                                        logger.LogError(ex,
-                                            "Failed to update EventStream record {EventStreamId} for event {EventId}",
-                                            existingToUpdate.Id, evt.Id);
-                                    }
-                                }
                             }
-                            else
+
+                            if (youtubeStream == null)
                             {
+                                // Broadcast missing on YouTube (or no broadcast id); create a replacement and repoint the existing record
                                 logger.LogInformation(
-                                    "Could not resolve broadcast id for existing stream; creating new stream instead for event {EventId} day {Day}",
+                                    "Could not update existing broadcast; creating new stream instead for event {EventId} day {Day}",
                                     evt.Id, day);
-                                youtubeStream = await youtubeService.CreateNewLiveStreamAsync(acctId, streamTitle,
+                                youtubeStream = await youtubeService.CreateNewLiveStreamAsync(acctId, defaultStream, streamTitle,
                                     description ?? string.Empty, streamDate, thumbnail, cancellationToken: ct);
+                            }
+
+                            // Update the db
+                            if (youtubeStream != null && existingToUpdate != null)
+                            {
+                                try
+                                {
+                                    await dataContext.EventStreams.Where(es => es.Id == existingToUpdate.Id)
+                                        .ExecuteUpdateAsync(s =>
+                                                s.SetProperty(e => e.Title, streamTitle)
+                                                    .SetProperty(e => e.StartTime, streamDate)
+                                                    // TODO: we should put together StreamInfos first so we can ensure consistency
+                                                    .SetProperty(e => e.EndTime, streamDate.AddDays(1))
+                                                    .SetProperty(e => e.InternalId, youtubeStream.BroadcastId)
+                                                    .SetProperty(e => e.Url,
+                                                        $"https://www.youtube.com/embed/{youtubeStream.BroadcastId}")
+                                                    .SetProperty(e => e.CaptionIngestionUrl, youtubeStream.CaptionIngestionUrl),
+                                            cancellationToken: ct);
+                                    isUpdate = true;
+                                }
+                                catch (Exception ex)
+                                {
+                                    logger.LogError(ex,
+                                        "Failed to update EventStream record {EventStreamId} for event {EventId}",
+                                        existingToUpdate.Id, evt.Id);
+                                }
                             }
                         }
                         else
@@ -295,7 +318,7 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
                                     evt.Id, day, streamDate);
                             }
                             logger.LogInformation("No existing YouTube stream found for event {EventId} on day {Day}; creating new stream", evt.Id, day);
-                            youtubeStream = await youtubeService.CreateNewLiveStreamAsync(acctId, streamTitle,
+                            youtubeStream = await youtubeService.CreateNewLiveStreamAsync(acctId, defaultStream, streamTitle,
                                 description ?? string.Empty, streamDate, thumbnail, cancellationToken: ct);
                         }
 
@@ -310,17 +333,17 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
                                 StartTime = streamDate,
                                 EndTime = streamDate.AddHours(24),
                                 InternalId = youtubeStream.BroadcastId,
-                                IsUpdate = exists1 || exists2
+                                CaptionIngestionUrl = youtubeStream.CaptionIngestionUrl,
+                                IsUpdate = isUpdate
                             });
                         }
                     }
-                    
-                    var firstStream = youtubeStreams.FirstOrDefault();
-                    if (firstStream != null)
+
+                    // Only hand the default key to the cart if this run actually created/updated broadcasts bound to it
+                    if (youtubeStreams.Count > 0)
                     {
-                        // Use the ingestion address as the RTMP URL and the stream name as the key
-                        rtmpUrl = firstStream.RtmpIngestionAddress;
-                        streamKey = firstStream.StreamName;
+                        rtmpUrl = defaultStream.RtmpIngestionAddress;
+                        streamKey = defaultStream.StreamName;
                     }
                 }
                 catch (Exception ex)
@@ -345,6 +368,15 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
             {
                 cart.SetFirstStreamInfo(rtmpUrl, streamKey);
                 await dataContext.SaveChangesAsync(ct);
+                logger.LogInformation(
+                    "Set stream 0 on cart {CartId} for event {EventId} to {RtmpUrl} with key ending '{KeySuffix}'",
+                    cart.Id, evt.Id, rtmpUrl, streamKey.Length > 4 ? streamKey[^4..] : streamKey);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "No AV cart assigned to truck route {TruckRouteId}; stream key for event {EventId} not saved",
+                    evt.TruckRoute.Id, evt.Id);
             }
         }
 
@@ -422,7 +454,8 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
                             Title = s.StreamName,
                             Url = s.EmbedUrl,
                             StartTime = s.StartTime,
-                            EndTime = s.EndTime
+                            EndTime = s.EndTime,
+                            CaptionIngestionUrl = s.CaptionIngestionUrl
                         };
 
                         dataContext.EventStreams?.Add(dbStream);
@@ -441,10 +474,19 @@ public class EventStreamService(DataContext dataContext, IServiceProvider servic
     
     public async Task CreateEventStreams(Event[] events)
     {
+        // Resolve each YouTube account's default stream key once for the whole batch
+        var defaultYoutubeStreams = new ConcurrentDictionary<string, Lazy<Task<ResolvedYoutubeStream?>>>(StringComparer.OrdinalIgnoreCase);
+
         await Parallel.ForEachAsync(events, new ParallelOptions
         {
             MaxDegreeOfParallelism = 4
-        }, async (evt, ct) => await CreateEventStreamFromRoute(evt, ct));
+        }, async (evt, ct) =>
+        {
+            // DbContext isn't thread-safe, so give each parallel event its own scope (DataContext, YoutubeService, etc.)
+            await using var scope = services.CreateAsyncScope();
+            var scopedService = scope.ServiceProvider.GetRequiredService<EventStreamService>();
+            await scopedService.CreateEventStreamFromRoute(evt, ct, defaultYoutubeStreams);
+        });
     }
 
     /// <summary>
@@ -618,5 +660,6 @@ public class StreamInfo
     public required DateTime StartTime { get; set; }
     public required DateTime EndTime { get; set; }
     public required string? InternalId { get; set; }
+    public string? CaptionIngestionUrl { get; set; }
     public required bool IsUpdate { get; set; }
 }
