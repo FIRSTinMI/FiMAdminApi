@@ -287,7 +287,7 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
                 RtmpIngestionAddress: ingestion.IngestionAddress ?? string.Empty,
                 StreamName: ingestion.StreamName,
                 ChannelId: chosen.Snippet?.ChannelId,
-                CaptionIngestionUrl: chosen.ContentDetails?.ClosedCaptionsIngestionUrl
+                CaptionIngestionUrl: TemplateCaptionUrl(chosen.ContentDetails?.ClosedCaptionsIngestionUrl, ingestion.StreamName)
             );
         }
         catch (Exception ex)
@@ -356,7 +356,7 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
                     RtmpIngestionAddress: created.Cdn?.IngestionInfo?.IngestionAddress ?? string.Empty,
                     StreamName: created.Cdn?.IngestionInfo?.StreamName ?? string.Empty,
                     ChannelId: created.Snippet?.ChannelId,
-                    CaptionIngestionUrl: created.ContentDetails?.ClosedCaptionsIngestionUrl
+                    CaptionIngestionUrl: TemplateCaptionUrl(created.ContentDetails?.ClosedCaptionsIngestionUrl, created.Cdn?.IngestionInfo?.StreamName)
                 );
             }
 
@@ -984,6 +984,29 @@ public class YoutubeService(IConfiguration configuration, ILogger<YoutubeService
             LatencyPreference = existing?.LatencyPreference
         };
     }
+
+    /// <summary>
+    /// The caption ingestion URL embeds the stream key (e.g. ...closedcaption?cid=&lt;key&gt;), and event_streams is broadly
+    /// readable, so store it as a template with <see cref="StreamKeyPlaceholder"/> in place of the key. Consumers substitute
+    /// the cart's stream key. If the key can't be found in the URL, return null rather than risk storing a secret.
+    /// </summary>
+    private string? TemplateCaptionUrl(string? captionUrl, string? streamKey)
+    {
+        if (string.IsNullOrWhiteSpace(captionUrl)) return null;
+        if (string.IsNullOrWhiteSpace(streamKey)) return null;
+
+        if (captionUrl.Contains(streamKey, StringComparison.Ordinal))
+            return captionUrl.Replace(streamKey, StreamKeyPlaceholder, StringComparison.Ordinal);
+
+        var encodedKey = Uri.EscapeDataString(streamKey);
+        if (encodedKey != streamKey && captionUrl.Contains(encodedKey, StringComparison.Ordinal))
+            return captionUrl.Replace(encodedKey, StreamKeyPlaceholder, StringComparison.Ordinal);
+
+        logger.LogWarning("Caption ingestion URL does not contain the stream key in a recognized form; not storing it.");
+        return null;
+    }
+
+    public const string StreamKeyPlaceholder = "{stream-key}";
 
     private static Google.Apis.YouTube.v3.YouTubeService BuildYtClient(string accessToken)
     {
