@@ -26,4 +26,6 @@ public class EventStream
 
     public DateTimeOffset StartTime { get; set; }
     public DateTimeOffset EndTime { get; set; }
+
+    public string? CaptionIngestionUrl { get; set; }
 }
